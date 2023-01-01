@@ -1,0 +1,222 @@
+# =============================================================================
+# OS, Editor & Local Environment
+# =============================================================================
+.claude/worktrees/
+.DS_Store
+.env
+*.swp
+*.swo
+*~
+Thumbs.db
+
+# =============================================================================
+# Build Outputs, Generated Sites & Tool Caches
+# =============================================================================
+_site/
+.build/
+/build/
+.cache/
+.gocache/
+.gomodcache/
+.tmp/
+public_html/dist/
+static/
+
+# =============================================================================
+# JavaScript Dependencies
+# =============================================================================
+node_modules/
+package-lock.json
+
+# =============================================================================
+# Local Archives, Logs & Captured Data
+# =============================================================================
+*.csv
+*.log
+*.vrlog
+archive/
+backup/
+logs/
+
+# =============================================================================
+# Go Binaries, Tools & Test Outputs
+# =============================================================================
+*.test
+/app-sweep
+app-*
+/backfill_ring_elevations
+/deploy
+/gen-vrlog
+mock_serial_port*
+/pcap-analyse
+/radar
+/replay-server
+/settling-eval
+/sweep
+/visualiser-server
+
+# Single multi-call binary build outputs (build-velocity*, go-ci, dev).
+/velocity
+/velocity-ctl*
+/velocity-local
+[0-9]*-velocity-[0-9]*
+[0-9]*-velocity-ctl-*
+[0-9]*-velocity-report-*
+velocity-deploy*
+velocity-report-*
+
+# =============================================================================
+# Pi Image Build (pi-gen)
+# =============================================================================
+*.img
+*.img.xz
+*.img.xz.sha256
+image/.pi-gen/
+image/stage-velocity/00-install-packages/files/
+image/stage-velocity/03-velocity-config/files/*
+image/velocity-binaries/
+
+# =============================================================================
+# Database Files
+# =============================================================================
+*.db
+*.db-shm
+*.db-wal
+internal/db/schema.sql.bak
+sensor_data.*
+
+# =============================================================================
+# Python
+# =============================================================================
+# Virtual environments
+.venv/
+ENV/
+env/
+venv/
+
+# Byte-compiled / cached
+.Python
+**/__pycache__/
+__pycache__/
+*.py[cod]
+*.so
+*$py.class
+
+# Package metadata (egg-info directories)
+*.egg
+*.egg-info/
+.eggs/
+
+# Python tooling
+.pytest_cache/
+.tox/
+
+# =============================================================================
+# Coverage Reports
+# =============================================================================
+.coverage
+*.profraw
+coverage.out
+coverage*.out
+coverage.html
+coverage/
+htmlcov/
+htmlcov-python/
+scripts/*.cover
+web/coverage/
+
+# =============================================================================
+# Reports & Other Generated Artifacts
+# =============================================================================
+*_velocity.report_*.pdf
+*_velocity.report_*.zip
+histogram_*.png
+
+# =============================================================================
+# Web Frontend (SvelteKit)
+# =============================================================================
+web/.env.*
+!web/.env.example
+!web/.env.test
+web/.netlify/
+web/.output/
+web/.svelte-kit/
+web/.vercel/
+web/.wrangler/
+web/build/
+web/vite.config.js.timestamp-*
+web/vite.config.ts.timestamp-*
+
+# =============================================================================
+# Docs Site (Eleventy)
+# =============================================================================
+!docs_html/_site/
+docs_html/_site/*
+!docs_html/_site/.embed-stub
+docs_html/src/data
+docs_html/src/docs
+docs_html/src/*.md
+!docs_html/src/index.md
+
+# =============================================================================
+# Tool Outputs & Legacy Generators
+# =============================================================================
+# Legacy local leftovers from the removed Python PDF generator.
+tools/pdf-generator/
+
+# Generic tool output directories.
+tools/*/output/*
+
+# Rack drawing — ignore loose SVG exports and generated build artefacts,
+# but keep the directory placeholder.
+tools/rack-drawing/*.svg
+tools/rack-drawing/build/*
+!tools/rack-drawing/build/.gitkeep
+
+# =============================================================================
+# macOS Visualiser (Xcode/Swift)
+# =============================================================================
+# Build artifacts
+tools/visualiser-macos/.build/
+tools/visualiser-macos/build/
+tools/visualiser-macos/DerivedData/
+
+# Test results
+tools/visualiser-macos/TestResults*
+
+# User-specific Xcode data
+tools/visualiser-macos/**/xcuserdata/
+
+# Swift Package Manager
+tools/visualiser-macos/.swiftpm/
+tools/visualiser-macos/Packages/
+
+# Generated protobuf files (regenerate with: make proto-gen-swift)
+tools/visualiser-macos/VelocityVisualiser/gRPC/Generated/*.swift
+tools/visualiser-macos/VelocityVisualiser/gRPC/Generated/*.swift.disabled
+
+# Generated at build time (rotates on every build); a placeholder is checked
+# in so the file exists, but the real output must not pollute commits
+tools/visualiser-macos/VelocityVisualiser/App/BuildInfo.swift
+
+# =============================================================================
+# Data & Analysis Directories
+# =============================================================================
+data/**/*.csv
+data/**/*.db
+data/**/*.json
+data/**/*.sqlite
+data/**/results/*
+data/maths/papers/*.pdf
+data/maths/papers/download-status.md
+data/structures/SCHEMA.dot
+
+# =============================================================================
+# Embedded Typst Binary
+# =============================================================================
+internal/report/typst/typstbin/dist/typst
+internal/report/typst/typstbin/dist/typst.exe
+
+# Developer-installed typst binary (make install-typst / runtime auto-download)
+bin/typst
+bin/typst.exe

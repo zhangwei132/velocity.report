@@ -1,0 +1,1 @@
+../lidar/architecture/schema-hardening.md

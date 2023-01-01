@@ -1,0 +1,215 @@
+const syntaxHighlight = require("@11ty/eleventy-plugin-syntaxhighlight");
+const markdownIt = require("markdown-it");
+const markdownItAnchor = require("markdown-it-anchor");
+const cheerio = require("cheerio");
+
+module.exports = function (eleventyConfig) {
+  // Add syntax highlighting plugin
+  eleventyConfig.addPlugin(syntaxHighlight);
+
+  // Configure markdown-it with plugins
+  const markdownLibrary = markdownIt({
+    html: true,
+    breaks: false,
+    linkify: true,
+    typographer: true,
+  }).use(markdownItAnchor, {
+    permalink: markdownItAnchor.permalink.ariaHidden({
+      placement: "after",
+      class: "header-anchor",
+      symbol: "#",
+      ariaHidden: false,
+    }),
+    level: [1, 2, 3, 4],
+    slugify: eleventyConfig.getFilter("slugify"),
+  });
+
+  // Wrap images in a link that opens the full-size image in a new tab
+  const defaultImageRender =
+    markdownLibrary.renderer.rules.image ||
+    function (tokens, idx, options, env, self) {
+      return self.renderToken(tokens, idx, options);
+    };
+  markdownLibrary.renderer.rules.image = function (
+    tokens,
+    idx,
+    options,
+    env,
+    self,
+  ) {
+    const token = tokens[idx];
+    const src = token.attrGet("src") || "";
+    const escapedSrc = markdownLibrary.utils.escapeHtml(src);
+    const img = defaultImageRender(tokens, idx, options, env, self);
+    return `<a href="${escapedSrc}" target="_blank" rel="noopener noreferrer">${img}</a>`;
+  };
+
+  eleventyConfig.setLibrary("md", markdownLibrary);
+
+  // Copy static files directly to output
+  eleventyConfig.addPassthroughCopy({ "src/images": "img" });
+  eleventyConfig.addPassthroughCopy("src/js");
+  eleventyConfig.addPassthroughCopy({ "src/design": "design" });
+
+  // Homepage uses a pure CSS file (not processed by Tailwind) — pass it through
+  eleventyConfig.addPassthroughCopy({
+    "src/css/homepage.css": "css/homepage.css",
+  });
+  eleventyConfig.addPassthroughCopy({ "src/css/header.css": "css/header.css" });
+  eleventyConfig.addPassthroughCopy({ "src/css/footer.css": "css/footer.css" });
+  eleventyConfig.addPassthroughCopy({ "src/css/fonts.css": "css/fonts.css" });
+  // three.module.js re-exports from ./three.core.js (a sibling relative import),
+  // so both files must be vendored or the browser 404s on three.core.js.
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/three/build/three.module.js": "vendor/three/three.module.js",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/three/build/three.core.js": "vendor/three/three.core.js",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/@fontsource/geist/files/geist-latin-400-normal.woff2":
+      "vendor/fonts/geist/geist-latin-400-normal.woff2",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/@fontsource/geist/files/geist-latin-500-normal.woff2":
+      "vendor/fonts/geist/geist-latin-500-normal.woff2",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/@fontsource/geist/files/geist-latin-600-normal.woff2":
+      "vendor/fonts/geist/geist-latin-600-normal.woff2",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/@fontsource/geist/files/geist-latin-700-normal.woff2":
+      "vendor/fonts/geist/geist-latin-700-normal.woff2",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/@fontsource/geist/files/geist-latin-800-normal.woff2":
+      "vendor/fonts/geist/geist-latin-800-normal.woff2",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-400-normal.woff2":
+      "vendor/fonts/jetbrains-mono/jetbrains-mono-latin-400-normal.woff2",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-500-normal.woff2":
+      "vendor/fonts/jetbrains-mono/jetbrains-mono-latin-500-normal.woff2",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/@fontsource/jetbrains-mono/files/jetbrains-mono-latin-600-normal.woff2":
+      "vendor/fonts/jetbrains-mono/jetbrains-mono-latin-600-normal.woff2",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/@fontsource/newsreader/files/newsreader-latin-400-italic.woff2":
+      "vendor/fonts/newsreader/newsreader-latin-400-italic.woff2",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/@fontsource/eb-garamond/files/eb-garamond-latin-400-normal.woff2":
+      "vendor/fonts/eb-garamond/eb-garamond-latin-400-normal.woff2",
+  });
+  eleventyConfig.addPassthroughCopy({
+    "node_modules/@fontsource/eb-garamond/files/eb-garamond-latin-500-normal.woff2":
+      "vendor/fonts/eb-garamond/eb-garamond-latin-500-normal.woff2",
+  });
+
+  // Copy video files to output
+  eleventyConfig.addPassthroughCopy("src/video");
+
+  // Copy os-list JSON for Raspberry Pi Imager catalogue
+  eleventyConfig.addPassthroughCopy({
+    "../image/os-list-velocity.json": "rpi.json",
+  });
+
+  // Serve release metadata at /release.json for velocity-ctl and external consumers
+  eleventyConfig.addPassthroughCopy({
+    "src/_data/release.json": "release.json",
+  });
+
+  // Watch CSS source files for changes (triggers Eleventy rebuild)
+  eleventyConfig.addWatchTarget("./src/css/");
+
+  // Tell the dev server to reload when Tailwind writes compiled CSS to _site/
+  eleventyConfig.setServerOptions({
+    liveReload: true,
+    domDiff: true,
+    watch: ["_site/css/**"],
+  });
+
+  // Add collection for guides
+  eleventyConfig.addCollection("guides", function (collectionApi) {
+    return collectionApi.getFilteredByGlob("src/guides/**/*.md");
+  });
+
+  // Add collection for getting started pages
+  eleventyConfig.addCollection("gettingStarted", function (collectionApi) {
+    return collectionApi.getFilteredByGlob("src/getting-started/**/*.md");
+  });
+
+  // Add collection for reference docs
+  eleventyConfig.addCollection("reference", function (collectionApi) {
+    return collectionApi.getFilteredByGlob("src/reference/**/*.md");
+  });
+
+  // Add a custom filter for reading time estimation
+  eleventyConfig.addFilter("readingTime", (content) => {
+    const wordsPerMinute = 200;
+    const numberOfWords = content.split(/\s/g).length;
+    const minutes = Math.ceil(numberOfWords / wordsPerMinute);
+    return minutes;
+  });
+
+  // Add a date filter for formatting dates
+  eleventyConfig.addFilter("dateDisplay", (dateObj) => {
+    return new Date(dateObj).toLocaleDateString("en-US", {
+      year: "numeric",
+      month: "long",
+      day: "numeric",
+    });
+  });
+
+  // Table of contents: extract h2 headings into a flat list
+  eleventyConfig.addFilter("table_of_contents", (html) => {
+    if (!html || typeof html !== "string") return [];
+
+    const $ = cheerio.load(html, { decodeEntities: false }, false);
+    const headings = $("h2").toArray();
+
+    if (headings.length < 2) return [];
+
+    const items = [];
+    for (const heading of headings) {
+      const text = $(heading).text().replace(/#$/, "").trim();
+      const id = heading.attribs?.id;
+      if (!text || !id) continue;
+      items.push({ id, text });
+    }
+
+    return items;
+  });
+
+  // Split content at first <h2> — returns everything before it
+  eleventyConfig.addFilter("content_preamble", (html) => {
+    if (!html || typeof html !== "string") return html;
+    const idx = html.search(/<h2[\s>]/i);
+    return idx === -1 ? html : html.slice(0, idx);
+  });
+
+  // Split content at first <h2> — returns everything from it onward
+  eleventyConfig.addFilter("content_body", (html) => {
+    if (!html || typeof html !== "string") return "";
+    const idx = html.search(/<h2[\s>]/i);
+    return idx === -1 ? "" : html.slice(idx);
+  });
+
+  return {
+    dir: {
+      input: "src",
+      output: "_site",
+      includes: "_includes",
+      layouts: "_layouts",
+      data: "_data",
+    },
+    templateFormats: ["md", "njk"],
+    htmlTemplateEngine: false,
+    markdownTemplateEngine: "njk",
+  };
+};

@@ -1,0 +1,51 @@
+{
+  "imager": {
+    "latest_version": "1.0.0",
+    "url": "https://github.com/banshee-data/velocity.report/releases",
+    "devices": [
+      {
+        "name": "Raspberry Pi 5",
+        "tags": ["pi5-64bit"],
+        "icon": "https://velocity.report/img/RPi_5.png",
+        "description": "Raspberry Pi 5 and 500",
+        "matching_type": "exclusive",
+        "default": true,
+        "capabilities": []
+      },
+      {
+        "name": "Raspberry Pi 4",
+        "tags": ["pi4-64bit"],
+        "icon": "https://velocity.report/img/RPi_4.png",
+        "description": "Raspberry Pi 4 Model B, 400, and Compute Module 4",
+        "matching_type": "inclusive",
+        "capabilities": []
+      },
+      {
+        "name": "Raspberry Pi 3",
+        "tags": ["pi3-64bit"],
+        "icon": "https://velocity.report/img/RPi_3.png",
+        "description": "Raspberry Pi 3 Model A+ / B / B+",
+        "matching_type": "inclusive",
+        "capabilities": []
+      }
+    ]
+  },
+  "os_list": [
+    {
+      "name": "velocity.report",
+      "description": "Privacy-first traffic monitoring for neighbourhood change-makers. Radar, PDF reporting, and web dashboard.",
+      "url": "https://github.com/banshee-data/velocity.report/releases/download/v0.5.1-pre24/velocity-report-0.5.1-pre24.img.xz",
+      "extract_size": 2491416576,
+      "extract_sha256": "2fc6f1afecc2b2ebc863d70fd47dcea41b8f27b561e4e87edb857604deb8f611",
+      "image_download_size": 362087036,
+      "release_date": "2026-06-09",
+      "icon": "https://velocity.report/img/icon-256.png",
+      "website": "https://velocity.report",
+      "init_format": "systemd",
+      "architecture": "arm64",
+      "devices": ["pi3-64bit", "pi4-64bit", "pi5-64bit"],
+      "capabilities": [],
+      "url_info": "https://velocity.report/guides/setup/"
+    }
+  ]
+}

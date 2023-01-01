@@ -1,0 +1,116 @@
+name: 🧹 Weekly Auto-fix
+
+on:
+  schedule:
+    # Cron format: minute hour day-of-month month day-of-week
+    # Run every Monday at 6:00 AM UTC
+    - cron: "0 6 * * 1"
+  workflow_dispatch: # Allow manual trigger
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  autofix:
+    name: Auto-fix Formatting
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version-file: go.mod
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "20.19.0"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+
+      - name: Install web dependencies
+        run: cd web && pnpm install --frozen-lockfile
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+      # Step 2: Format Go code
+      - name: Format Go code
+        run: make format-go
+
+      - name: Commit Go formatting
+        run: |
+          if [[ -n $(git status --porcelain) ]]; then
+            git add -A
+            git commit -m "[ci][go] auto-fix formatting (gofmt -s -w)"
+          fi
+
+      # Step 3: Format Web code
+      - name: Format Web code
+        run: make format-web
+
+      - name: Commit Web formatting
+        run: |
+          if [[ -n $(git status --porcelain) ]]; then
+            git add -A
+            git commit -m "[ci][js] auto-fix formatting (prettier)"
+          fi
+
+      # Step 5: Fix doc header metadata format
+      - name: Fix doc header metadata
+        run: python3 scripts/check-doc-header-metadata.py --fix
+
+      - name: Commit doc header metadata fixes
+        run: |
+          if [[ -n $(git status --porcelain) ]]; then
+            git add -A
+            git commit -m "[ci][docs] auto-fix header metadata format"
+          fi
+
+      # Step 6: Create PR if any commits were made
+      - name: Check for commits
+        id: commits
+        run: |
+          if [[ $(git rev-list --count HEAD ^origin/main) -gt 0 ]]; then
+            echo "has_commits=true" >> $GITHUB_OUTPUT
+            echo "Created $(git rev-list --count HEAD ^origin/main) commit(s)"
+          else
+            echo "has_commits=false" >> $GITHUB_OUTPUT
+            echo "No changes needed"
+          fi
+
+      - name: Create Pull Request
+        if: steps.commits.outputs.has_commits == 'true'
+        uses: peter-evans/create-pull-request@271a8d0340265f705b14b6d32b9829c1cb33d45e # v7.0.8
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          title: "🧹 Weekly formatting cleanup"
+          body: |
+            This PR was automatically created by the weekly lint auto-fix workflow.
+
+            ## Changes
+            This PR contains separate commits for each type of fix:
+            1. **Go formatting**: `make format-go` (gofmt -s -w)
+            2. **Web formatting**: `make format-web` (prettier)
+            3. **Doc header metadata**: `check-doc-header-metadata.py --fix` (format normalisation and date key removal)
+
+            ## Why this PR exists
+            CI lint jobs are advisory (non-blocking) to reduce friction for contributors.
+            This weekly cleanup ensures the codebase stays consistently formatted and version references stay synchronized with GitHub Actions runners.
+
+            ---
+            _This PR can be merged without review if CI passes._
+          branch: ci/weekly-lint-autofix
+          delete-branch: true
+          labels: |
+            automated
+            formatting

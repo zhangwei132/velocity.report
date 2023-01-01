@@ -1,0 +1,1379 @@
+// MetalRenderer.swift
+// Main Metal renderer for point clouds, boxes, and trails.
+//
+// This renderer uses Metal for efficient GPU-accelerated rendering of:
+// - Point clouds as point sprites
+// - Bounding boxes as instanced geometry
+// - Track trails as polylines
+// - 2D overlays for debug visualisation
+//
+// M7: Uses pre-allocated buffer reuse to reduce allocation pressure
+// at 10-20 fps with 70k points per frame.
+
+import MetalKit
+import QuartzCore
+import simd
+
+/// Main renderer that coordinates all Metal drawing.
+class MetalRenderer: NSObject, MTKViewDelegate {
+
+    // MARK: - Metal Resources
+
+    let device: MTLDevice
+    let commandQueue: MTLCommandQueue
+
+    // Render pipelines
+    var pointCloudPipeline: MTLRenderPipelineState?
+    var boxPipeline: MTLRenderPipelineState?
+    var trailPipeline: MTLRenderPipelineState?
+    var linePipeline: MTLRenderPipelineState?  // M6: Debug overlay lines
+
+    // Depth stencil
+    var depthStencilState: MTLDepthStencilState?
+
+    // MARK: - Uniforms
+
+    struct Uniforms {
+        var modelViewProjection: simd_float4x4
+        var modelView: simd_float4x4
+        var pointSize: Float
+        var time: Float
+        var padding: simd_float2
+    }
+
+    var uniforms = Uniforms(
+        modelViewProjection: matrix_identity_float4x4, modelView: matrix_identity_float4x4,
+        pointSize: 5.0, time: 0, padding: simd_float2(0, 0))
+
+    // MARK: - Camera
+
+    var camera = Camera()
+
+    // Camera control state
+    private var isDragging = false
+    private var lastMouseLocation = CGPoint.zero
+    private var cameraModifier: CameraModifier = .orbit
+
+    enum CameraModifier {
+        case orbit  // Rotate around target
+        case pan  // Move parallel to view
+    }
+
+    // MARK: - Frame Data
+
+    // M3.5: Composite renderer for split streaming
+    var compositeRenderer: CompositePointCloudRenderer?
+
+    // Legacy point buffer (for backwards compatibility)
+    var pointBuffer: MTLBuffer?
+    var pointCount: Int = 0
+    // M7: Buffer capacity tracking for pre-allocation reuse
+    private var pointBufferCapacity: Int = 0
+
+    var boxVertices: MTLBuffer?
+    var boxVertexCount: Int = 0
+    var boxInstances: MTLBuffer?
+    var boxInstanceCount: Int = 0
+
+    // M4: Cluster rendering
+    var clusterInstances: MTLBuffer?
+    var clusterInstanceCount: Int = 0
+
+    var trailVertices: MTLBuffer?
+    var trailVertexCount: Int = 0
+    var trailSegments: [(start: Int, count: Int)] = []  // Each trail's range in the buffer
+
+    // M5: Heading arrow vertices (rendered as lines showing OBB heading direction)
+    var headingArrowVertices: MTLBuffer?
+    var headingArrowVertexCount: Int = 0
+
+    // M6: Debug overlay buffers
+    var debugLineVertices: MTLBuffer?  // Association lines + residual vectors
+    var debugLineVertexCount: Int = 0
+    var ellipseVertices: MTLBuffer?  // Gating ellipses
+    var ellipseVertexCount: Int = 0
+    var ellipseSegments: [(start: Int, count: Int)] = []  // Each ellipse's range
+
+    // MARK: - Settings
+
+    var showPoints: Bool = true
+    var showBackground: Bool = true  // Background grid points toggle
+    var showBoxes: Bool = true
+    var showClusters: Bool = true  // M4: Toggle for cluster rendering
+    var showVelocity: Bool = true  // Toggle for heading/velocity arrows on tracks
+    var showTrails: Bool = true
+    var showDebug: Bool = false  // M6: Master debug overlay toggle
+    var showGating: Bool = false  // M6: Gating ellipses
+    var showAssociation: Bool = false  // M6: Association lines
+    var showResiduals: Bool = false  // M6: Residual vectors
+    var showGrid: Bool = true  // Ground reference grid
+    var showHeadingSource: Bool = false  // Debug: colour boxes by heading source instead of state
+    var pointSize: Float = 5.0
+    var backgroundColor: MTLClearColor = MTLClearColor(red: 0.1, green: 0.1, blue: 0.15, alpha: 1.0)
+
+    // Ground grid buffer (generated once)
+    var gridVertices: MTLBuffer?
+    var gridVertexCount: Int = 0
+
+    // M7: Track selection
+    var selectedTrackID: String?
+
+    // Track filtering: tracks in this set are hidden from rendering
+    var hiddenTrackIDs: Set<String> = []
+
+    // When true, foreground points not inside any visible track bounding box are hidden
+    var filterOnlyInBox: Bool = false
+
+    // Weak reference to the MTKView for on-demand redraw requests
+    weak var view: MTKView?
+
+    // Monotonic start time for framerate-independent time tracking
+    private let startTime: CFTimeInterval = CACurrentMediaTime()
+
+    // MARK: - Initialisation
+
+    init?(metalView: MTKView) {
+        guard let device = MTLCreateSystemDefaultDevice() else {
+            NSLog("[MetalRenderer] Metal is not supported on this device")
+            return nil
+        }
+
+        self.device = device
+
+        guard let commandQueue = device.makeCommandQueue() else {
+            NSLog("[MetalRenderer] Failed to create command queue")
+            return nil
+        }
+        self.commandQueue = commandQueue
+
+        super.init()
+
+        self.view = metalView
+        metalView.device = device
+        metalView.delegate = self
+        metalView.colorPixelFormat = .bgra8Unorm
+        metalView.depthStencilPixelFormat = .depth32Float
+        metalView.clearColor = backgroundColor
+
+        // Build pipelines
+        buildPipelines(metalView: metalView)
+        buildDepthStencil()
+        buildBoxGeometry()
+
+        // M3.5: Initialise composite renderer
+        compositeRenderer = CompositePointCloudRenderer(device: device)
+
+        // Generate ground reference grid
+        buildGridGeometry()
+    }
+
+    // MARK: - Ground Grid
+
+    /// Generates a ground-plane reference grid on z=0 spanning ±gridExtent metres
+    /// with lines every gridStep metres.  Uses the debugLineVertex format (7 floats
+    /// per vertex: x, y, z, r, g, b, a).
+    private func buildGridGeometry() {
+        let gridExtent: Float = 50  // ±50 m
+        let gridStep: Float = 5  // line every 5 m
+        let majorStep: Float = 10  // every 10 m slightly brighter
+
+        var verts: [Float] = []
+
+        // Grid lines parallel to X axis (varying Y)
+        var y: Float = -gridExtent
+        while y <= gridExtent {
+            let isMajor = abs(y.remainder(dividingBy: majorStep)) < 0.01
+            let alpha: Float = isMajor ? 0.25 : 0.12
+            let grey: Float = isMajor ? 0.5 : 0.35
+            // Start vertex
+            verts.append(contentsOf: [-gridExtent, y, 0, grey, grey, grey, alpha])
+            // End vertex
+            verts.append(contentsOf: [gridExtent, y, 0, grey, grey, grey, alpha])
+            y += gridStep
+        }
+
+        // Grid lines parallel to Y axis (varying X)
+        var x: Float = -gridExtent
+        while x <= gridExtent {
+            let isMajor = abs(x.remainder(dividingBy: majorStep)) < 0.01
+            let alpha: Float = isMajor ? 0.25 : 0.12
+            let grey: Float = isMajor ? 0.5 : 0.35
+            verts.append(contentsOf: [x, -gridExtent, 0, grey, grey, grey, alpha])
+            verts.append(contentsOf: [x, gridExtent, 0, grey, grey, grey, alpha])
+            x += gridStep
+        }
+
+        // Origin axes (slightly coloured)
+        // X axis (red)
+        verts.append(contentsOf: [-gridExtent, 0, 0, 0.6, 0.2, 0.2, 0.4])
+        verts.append(contentsOf: [gridExtent, 0, 0, 0.6, 0.2, 0.2, 0.4])
+        // Y axis (green)
+        verts.append(contentsOf: [0, -gridExtent, 0, 0.2, 0.6, 0.2, 0.4])
+        verts.append(contentsOf: [0, gridExtent, 0, 0.2, 0.6, 0.2, 0.4])
+
+        gridVertexCount = verts.count / 7
+        let bufferSize = verts.count * MemoryLayout<Float>.stride
+        gridVertices = device.makeBuffer(
+            bytes: verts, length: bufferSize, options: .storageModeShared)
+    }
+
+    // MARK: - Pipeline Setup
+
+    private func buildPipelines(metalView: MTKView) {
+        guard let library = device.makeDefaultLibrary() else {
+            print("Failed to create shader library")
+            return
+        }
+
+        // Point cloud pipeline
+        if let vertexFunc = library.makeFunction(name: "pointVertex"),
+            let fragmentFunc = library.makeFunction(name: "pointFragment")
+        {
+
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vertexFunc
+            descriptor.fragmentFunction = fragmentFunc
+            descriptor.colorAttachments[0].pixelFormat = metalView.colorPixelFormat
+            descriptor.depthAttachmentPixelFormat = metalView.depthStencilPixelFormat
+
+            // Enable blending for point sprites
+            descriptor.colorAttachments[0].isBlendingEnabled = true
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+
+            do {
+                pointCloudPipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+            } catch { print("Failed to create point cloud pipeline: \(error)") }
+        }
+
+        // Box pipeline
+        if let vertexFunc = library.makeFunction(name: "boxVertex"),
+            let fragmentFunc = library.makeFunction(name: "boxFragment")
+        {
+
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vertexFunc
+            descriptor.fragmentFunction = fragmentFunc
+            descriptor.colorAttachments[0].pixelFormat = metalView.colorPixelFormat
+            descriptor.depthAttachmentPixelFormat = metalView.depthStencilPixelFormat
+
+            do { boxPipeline = try device.makeRenderPipelineState(descriptor: descriptor) } catch {
+                print("Failed to create box pipeline: \(error)")
+            }
+        }
+
+        // Trail pipeline
+        if let vertexFunc = library.makeFunction(name: "trailVertex"),
+            let fragmentFunc = library.makeFunction(name: "trailFragment")
+        {
+
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vertexFunc
+            descriptor.fragmentFunction = fragmentFunc
+            descriptor.colorAttachments[0].pixelFormat = metalView.colorPixelFormat
+            descriptor.depthAttachmentPixelFormat = metalView.depthStencilPixelFormat
+
+            // Enable blending for trail fade
+            descriptor.colorAttachments[0].isBlendingEnabled = true
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+
+            do { trailPipeline = try device.makeRenderPipelineState(descriptor: descriptor) } catch
+            { print("Failed to create trail pipeline: \(error)") }
+        }
+
+        // M6: Debug line pipeline (uses debugLine shaders for coloured lines)
+        if let vertexFunc = library.makeFunction(name: "debugLineVertex"),
+            let fragmentFunc = library.makeFunction(name: "debugLineFragment")
+        {
+
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = vertexFunc
+            descriptor.fragmentFunction = fragmentFunc
+            descriptor.colorAttachments[0].pixelFormat = metalView.colorPixelFormat
+            descriptor.depthAttachmentPixelFormat = metalView.depthStencilPixelFormat
+
+            // Enable blending for debug overlays
+            descriptor.colorAttachments[0].isBlendingEnabled = true
+            descriptor.colorAttachments[0].sourceRGBBlendFactor = .sourceAlpha
+            descriptor.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+
+            do { linePipeline = try device.makeRenderPipelineState(descriptor: descriptor) } catch {
+                print("Failed to create debug line pipeline: \(error)")
+            }
+        }
+    }
+
+    private func buildDepthStencil() {
+        let descriptor = MTLDepthStencilDescriptor()
+        descriptor.depthCompareFunction = .less
+        descriptor.isDepthWriteEnabled = true
+        depthStencilState = device.makeDepthStencilState(descriptor: descriptor)
+    }
+
+    private func buildBoxGeometry() {
+        // Unit cube wireframe vertices (centered at origin, size 1x1x1)
+        // Will be scaled/rotated/translated by instance transforms
+        let vertices: [Float] = [
+            // Bottom face edges
+            -0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0, -0.5,
+            0.5, 0, -0.5, -0.5, 0,
+            // Top face edges
+            -0.5, -0.5, 1, 0.5, -0.5, 1, 0.5, -0.5, 1, 0.5, 0.5, 1, 0.5, 0.5, 1, -0.5, 0.5, 1, -0.5,
+            0.5, 1, -0.5, -0.5, 1,
+            // Vertical edges
+            -0.5, -0.5, 0, -0.5, -0.5, 1, 0.5, -0.5, 0, 0.5, -0.5, 1, 0.5, 0.5, 0, 0.5, 0.5, 1,
+            -0.5, 0.5, 0, -0.5, 0.5, 1,
+        ]
+
+        let bufferSize = vertices.count * MemoryLayout<Float>.stride
+        boxVertices = device.makeBuffer(
+            bytes: vertices, length: bufferSize, options: .storageModeShared)
+        boxVertexCount = vertices.count / 3  // Each vertex is 3 floats (x, y, z)
+    }
+
+    // MARK: - Frame Update
+
+    /// Update the renderer with a new frame of data.
+    func updateFrame(_ frame: FrameBundle) {
+        let trace = PerformanceTrace.begin(
+            "RendererUpdateFrame",
+            "frame=\(frame.frameID) type=\(frame.frameType.rawValue) points=\(frame.pointCloud?.pointCount ?? 0)"
+        )
+        defer {
+            trace.end(
+                "boxes=\(boxInstanceCount) clusters=\(clusterInstanceCount) trails=\(trailSegments.count)"
+            )
+        }
+
+        frameUpdateCount += 1
+
+        // M3.5: Use composite renderer for split streaming
+        compositeRenderer?.foregroundPointFilter =
+            filterOnlyInBox
+            ? { [weak self] x, y in self?.isPointInsideAnyBox(px: x, py: y) ?? false } : nil
+        compositeRenderer?.processFrame(frame)
+
+        // Legacy path: Update point cloud buffer directly for full frames
+        if frame.frameType == .full, let pointCloud = frame.pointCloud, pointCloud.pointCount > 0 {
+            updatePointBuffer(pointCloud)
+        }
+
+        // M4: Update box instances from tracks
+        if let tracks = frame.tracks { updateBoxInstances(tracks) }
+
+        // M4: Update cluster instances
+        if let clusters = frame.clusters { updateClusterInstances(clusters) }
+
+        // Update trails
+        if let tracks = frame.tracks { updateTrailBuffer(tracks) }
+
+        // M5: Update heading arrows from tracks + clusters
+        updateHeadingArrows(tracks: frame.tracks, clusters: frame.clusters)
+
+        // M6: Update debug overlays
+        if showDebug, let debug = frame.debug {
+            updateDebugOverlays(debug, tracks: frame.tracks)
+        } else {
+            debugLineVertexCount = 0
+            ellipseVertexCount = 0
+            ellipseSegments = []
+        }
+
+        // Request a redraw from the on-demand MTKView
+        view?.needsDisplay = true
+    }
+
+    private var frameUpdateCount: Int = 0
+
+    // M7: Buffer reallocation thresholds for pre-allocated buffer reuse
+    private static let shrinkThreshold: Int = 4  // Shrink if buffer is >4x needed
+    private static let growMargin: Float = 1.5  // Allocate 50% extra for headroom
+
+    /// M7: Determine if a buffer should be reallocated.
+    private func shouldReallocateBuffer(currentCapacity: Int, neededCount: Int) -> Bool {
+        // Need to grow: current capacity insufficient
+        if neededCount > currentCapacity { return true }
+        // Should shrink: buffer is excessively large (>4x needed)
+        if currentCapacity > neededCount * Self.shrinkThreshold && neededCount > 0 { return true }
+        return false
+    }
+
+    /// M7: Calculate new buffer capacity with growth margin.
+    private func calculateBufferCapacity(for count: Int) -> Int {
+        return Int(Float(count) * Self.growMargin)
+    }
+
+    /// M7: Update point buffer using pre-allocated buffer reuse.
+    /// Only reallocates when capacity is insufficient or excessively large.
+    private func updatePointBuffer(_ pointCloud: PointCloudFrame) {
+        let count = pointCloud.pointCount
+        guard count > 0 else { return }
+
+        // M7: Check if we need to reallocate the buffer
+        let neededVertices = count * 5  // 5 floats per vertex
+        if pointBuffer == nil
+            || shouldReallocateBuffer(
+                currentCapacity: pointBufferCapacity, neededCount: neededVertices)
+        {
+            let newCapacity = calculateBufferCapacity(for: neededVertices)
+            let bufferSize = newCapacity * MemoryLayout<Float>.stride
+            if let newBuffer = device.makeBuffer(length: bufferSize, options: .storageModeShared) {
+                pointBuffer = newBuffer
+                pointBufferCapacity = newCapacity
+            } else {
+                // Allocation failed; ensure capacity metadata does not claim a valid buffer.
+                pointBuffer = nil
+                pointBufferCapacity = 0
+            }
+        }
+
+        // Copy data into buffer, optionally filtering foreground points outside boxes
+        guard let buffer = pointBuffer else { return }
+        let ptr = buffer.contents().bindMemory(to: Float.self, capacity: neededVertices)
+
+        var outputCount = 0
+        for i in 0..<count {
+            var classification: Float = 0.0
+            if i < pointCloud.classification.count {
+                classification = Float(pointCloud.classification[i])
+            }
+
+            // When filterOnlyInBox is active, skip foreground points (classification=1)
+            // that are not inside any visible track bounding box
+            if filterOnlyInBox && classification == 1.0 {
+                let px = pointCloud.x[i]
+                let py = pointCloud.y[i]
+                if !isPointInsideAnyBox(px: px, py: py) { continue }
+            }
+
+            ptr[outputCount * 5 + 0] = pointCloud.x[i]
+            ptr[outputCount * 5 + 1] = pointCloud.y[i]
+            ptr[outputCount * 5 + 2] = pointCloud.z[i]
+            ptr[outputCount * 5 + 3] = Float(pointCloud.intensity[i]) / 255.0
+            ptr[outputCount * 5 + 4] = classification
+            outputCount += 1
+        }
+
+        pointCount = outputCount
+    }
+
+    /// Check if a 2D point (x,y) falls inside any visible track's bounding box.
+    /// Uses the last known tracks (from updateBoxInstances) and respects hiddenTrackIDs.
+    private func isPointInsideAnyBox(px: Float, py: Float) -> Bool {
+        guard let tracks = _lastTracks else { return false }
+        for track in tracks {
+            let halfL = (track.bboxLength > 0 ? track.bboxLength : 1.0) * 0.5
+            let halfW = (track.bboxWidth > 0 ? track.bboxWidth : 1.0) * 0.5
+            let heading = track.bboxHeadingRad != 0 ? track.bboxHeadingRad : track.headingRad
+
+            // Transform point into box-local coordinates (rotate by -heading)
+            let dx = px - track.x
+            let dy = py - track.y
+            let cosH = cos(-heading)
+            let sinH = sin(-heading)
+            let localX = dx * cosH - dy * sinH
+            let localY = dx * sinH + dy * cosH
+
+            if abs(localX) <= halfL && abs(localY) <= halfW { return true }
+        }
+        return false
+    }
+
+    private func updateBoxInstances(_ trackSet: TrackSet) {
+        // Cache tracks for hit testing (only visible ones)
+        _lastTracks = trackSet.tracks.filter { !hiddenTrackIDs.contains($0.trackID) }
+
+        // Each box instance: [transform matrix (16 floats) + colour (4 floats)]
+        var instances = [Float]()
+
+        for track in trackSet.tracks {
+            // Skip filtered-out tracks
+            if hiddenTrackIDs.contains(track.trackID) { continue }
+            // Build transform matrix
+            // Dimensions use per-frame cluster (DBSCAN) OBB dimensions from proto
+            // fields 18-20 (bbox_length / bbox_width / bbox_height).
+            let scale = simd_float4x4(
+                diagonal: simd_float4(
+                    track.bboxLength > 0 ? track.bboxLength : 1.0,
+                    track.bboxWidth > 0 ? track.bboxWidth : 1.0,
+                    track.bboxHeight > 0 ? track.bboxHeight : 1.0, 1.0))
+
+            // Use OBB heading for box orientation (aligns box to physical shape);
+            // fall back to velocity heading if OBB heading unavailable.
+            let boxHeading = track.bboxHeadingRad != 0 ? track.bboxHeadingRad : track.headingRad
+            let rotation = simd_float4x4(rotationZ: boxHeading)
+            let translation = simd_float4x4(translation: simd_float3(track.x, track.y, track.z))
+            let transform = translation * rotation * scale
+
+            // Add transform (16 floats)
+            for col in 0..<4 { for row in 0..<4 { instances.append(transform[col][row]) } }
+
+            // Add colour based on state (4 floats)
+            // M6: Highlight selected track
+            let isSelected = selectedTrackID == track.trackID
+            if isSelected {
+                instances.append(1.0)  // r (white highlight)
+                instances.append(1.0)  // g
+                instances.append(1.0)  // b
+                instances.append(track.alpha)  // alpha (supports fade-out)
+            } else if showHeadingSource {
+                // Debug: colour by heading source to diagnose angular drift
+                let colour = track.headingSource.colour
+                instances.append(colour.r)
+                instances.append(colour.g)
+                instances.append(colour.b)
+                instances.append(track.alpha)
+            } else {
+                let colour = track.state.colour
+                instances.append(colour.r)
+                instances.append(colour.g)
+                instances.append(colour.b)
+                instances.append(track.alpha)  // alpha (supports fade-out)
+            }
+        }
+
+        if !instances.isEmpty {
+            let bufferSize = instances.count * MemoryLayout<Float>.stride
+            boxInstances = device.makeBuffer(
+                bytes: instances, length: bufferSize, options: .storageModeShared)
+            boxInstanceCount = instances.count / 20  // 20 floats per instance (16 transform + 4 colour)
+        } else {
+            boxInstanceCount = 0
+        }
+    }
+
+    /// M4: Update cluster box instances.
+    /// M5: Uses OBB (oriented bounding box) dimensions when available.
+    private func updateClusterInstances(_ clusterSet: ClusterSet) {
+        // Each box instance: [transform matrix (16 floats) + colour (4 floats)]
+        var instances = [Float]()
+
+        for cluster in clusterSet.clusters {
+            let transform: simd_float4x4
+
+            if let obb = cluster.obb {
+                // M5: Use full OBB (centre, dimensions, heading)
+                let scale = simd_float4x4(
+                    diagonal: simd_float4(
+                        obb.length > 0 ? obb.length : 0.5, obb.width > 0 ? obb.width : 0.5,
+                        obb.height > 0 ? obb.height : 0.5, 1.0))
+
+                let rotation = simd_float4x4(rotationZ: obb.headingRad)
+                let translation = simd_float4x4(
+                    translation: simd_float3(obb.centerX, obb.centerY, obb.centerZ))
+                transform = translation * rotation * scale
+            } else {
+                // Fallback: AABB dimensions centred at centroid
+                let scale = simd_float4x4(
+                    diagonal: simd_float4(
+                        cluster.aabbLength > 0 ? cluster.aabbLength : 0.5,
+                        cluster.aabbWidth > 0 ? cluster.aabbWidth : 0.5,
+                        cluster.aabbHeight > 0 ? cluster.aabbHeight : 0.5, 1.0))
+
+                let translation = simd_float4x4(
+                    translation: simd_float3(
+                        cluster.centroidX, cluster.centroidY, cluster.centroidZ))
+                transform = translation * scale
+            }
+
+            // Add transform (16 floats)
+            for col in 0..<4 { for row in 0..<4 { instances.append(transform[col][row]) } }
+
+            // Add colour: cyan/blue for clusters (4 floats)
+            instances.append(0.0)  // r
+            instances.append(0.8)  // g (cyan)
+            instances.append(1.0)  // b
+            instances.append(0.7)  // alpha (slightly transparent)
+        }
+
+        if !instances.isEmpty {
+            let bufferSize = instances.count * MemoryLayout<Float>.stride
+            clusterInstances = device.makeBuffer(
+                bytes: instances, length: bufferSize, options: .storageModeShared)
+            clusterInstanceCount = clusterSet.clusters.count
+        } else {
+            clusterInstanceCount = 0
+        }
+    }
+
+    private func updateTrailBuffer(_ trackSet: TrackSet) {
+        // Trail vertices: [x, y, z, alpha] per vertex
+        var vertices = [Float]()
+        var segments: [(start: Int, count: Int)] = []
+
+        for trail in trackSet.trails {
+            // Skip filtered-out tracks
+            if hiddenTrackIDs.contains(trail.trackID) { continue }
+            let pointCount = trail.points.count
+            guard pointCount >= 2 else { continue }
+
+            let segmentStart = vertices.count / 4  // Start index for this trail
+
+            for (i, point) in trail.points.enumerated() {
+                let alpha = Float(i) / Float(pointCount - 1)  // fade from 0 to 1
+                vertices.append(point.x)
+                vertices.append(point.y)
+                vertices.append(0.1)  // slight Z offset
+                vertices.append(alpha)
+            }
+
+            segments.append((start: segmentStart, count: pointCount))
+        }
+
+        if !vertices.isEmpty {
+            let bufferSize = vertices.count * MemoryLayout<Float>.stride
+            trailVertices = device.makeBuffer(
+                bytes: vertices, length: bufferSize, options: .storageModeShared)
+            trailVertexCount = vertices.count / 4
+            trailSegments = segments
+        } else {
+            trailVertexCount = 0
+            trailSegments = []
+        }
+    }
+
+    // MARK: - M5: Heading Arrows
+
+    /// Generate heading arrow lines for tracks and clusters.
+    /// Each arrow is a line from centre along heading direction with a fixed length.
+    private func updateHeadingArrows(tracks: TrackSet?, clusters: ClusterSet?) {
+        // Debug line format: [x, y, z, r, g, b, a] per vertex (7 floats)
+        var vertices = [Float]()
+
+        // Track heading arrows (green) — gated by showVelocity
+        if showVelocity, let trackSet = tracks {
+            for track in trackSet.tracks {
+                if hiddenTrackIDs.contains(track.trackID) { continue }
+                guard track.bboxHeadingRad != 0 || track.headingRad != 0 else { continue }
+                // Prefer velocity-based heading (direction of travel) over PCA heading
+                // for track arrows. PCA heading (bboxHeadingRad) is used for box rotation
+                // but velocity heading better represents direction of motion.
+                let heading = track.headingRad != 0 ? track.headingRad : track.bboxHeadingRad
+                let arrowLength = max(track.bboxLength, track.bboxWidth, 1.0) * 0.8
+
+                let tipX = track.x + cos(heading) * arrowLength
+                let tipY = track.y + sin(heading) * arrowLength
+
+                let isSelected = selectedTrackID == track.trackID
+                let colour = track.state.colour
+                let arrowAlpha = track.alpha * (isSelected ? 1.0 : 0.8)
+
+                // Main arrow shaft
+                vertices.append(contentsOf: [
+                    track.x, track.y, track.z + 0.05, colour.r, colour.g, colour.b, arrowAlpha,
+                ])
+                vertices.append(contentsOf: [
+                    tipX, tipY, track.z + 0.05, colour.r, colour.g, colour.b, arrowAlpha,
+                ])
+
+                // Arrowhead left
+                let headAngle: Float = .pi / 6  // 30 degrees
+                let headLen = arrowLength * 0.25
+                let leftX = tipX - cos(heading - headAngle) * headLen
+                let leftY = tipY - sin(heading - headAngle) * headLen
+                vertices.append(contentsOf: [
+                    tipX, tipY, track.z + 0.05, colour.r, colour.g, colour.b, arrowAlpha,
+                ])
+                vertices.append(contentsOf: [
+                    leftX, leftY, track.z + 0.05, colour.r, colour.g, colour.b, arrowAlpha,
+                ])
+
+                // Arrowhead right
+                let rightX = tipX - cos(heading + headAngle) * headLen
+                let rightY = tipY - sin(heading + headAngle) * headLen
+                vertices.append(contentsOf: [
+                    tipX, tipY, track.z + 0.05, colour.r, colour.g, colour.b, arrowAlpha,
+                ])
+                vertices.append(contentsOf: [
+                    rightX, rightY, track.z + 0.05, colour.r, colour.g, colour.b, arrowAlpha,
+                ])
+            }
+        }
+
+        // Cluster heading arrows (cyan, only when OBB is present)
+        if showClusters, let clusterSet = clusters {
+            for cluster in clusterSet.clusters {
+                guard let obb = cluster.obb else { continue }
+                let arrowLength = max(obb.length, obb.width, 0.5) * 0.6
+
+                let tipX = obb.centerX + cos(obb.headingRad) * arrowLength
+                let tipY = obb.centerY + sin(obb.headingRad) * arrowLength
+
+                // Arrow shaft
+                vertices.append(contentsOf: [
+                    obb.centerX, obb.centerY, obb.centerZ + 0.05, 0.0, 0.8, 1.0, 0.6,  // cyan
+                ])
+                vertices.append(contentsOf: [tipX, tipY, obb.centerZ + 0.05, 0.0, 0.8, 1.0, 0.6])
+
+                // Arrowhead
+                let headAngle: Float = .pi / 6
+                let headLen = arrowLength * 0.25
+                let leftX = tipX - cos(obb.headingRad - headAngle) * headLen
+                let leftY = tipY - sin(obb.headingRad - headAngle) * headLen
+                let rightX = tipX - cos(obb.headingRad + headAngle) * headLen
+                let rightY = tipY - sin(obb.headingRad + headAngle) * headLen
+
+                vertices.append(contentsOf: [tipX, tipY, obb.centerZ + 0.05, 0.0, 0.8, 1.0, 0.6])
+                vertices.append(contentsOf: [leftX, leftY, obb.centerZ + 0.05, 0.0, 0.8, 1.0, 0.6])
+                vertices.append(contentsOf: [tipX, tipY, obb.centerZ + 0.05, 0.0, 0.8, 1.0, 0.6])
+                vertices.append(contentsOf: [
+                    rightX, rightY, obb.centerZ + 0.05, 0.0, 0.8, 1.0, 0.6,
+                ])
+            }
+        }
+
+        if !vertices.isEmpty {
+            let bufferSize = vertices.count * MemoryLayout<Float>.stride
+            headingArrowVertices = device.makeBuffer(
+                bytes: vertices, length: bufferSize, options: .storageModeShared)
+            headingArrowVertexCount = vertices.count / 7  // 7 floats per vertex
+        } else {
+            headingArrowVertexCount = 0
+        }
+    }
+
+    // MARK: - M6: Debug Overlays
+
+    /// Generate debug overlay geometry from DebugOverlaySet.
+    private func updateDebugOverlays(_ debug: DebugOverlaySet, tracks: TrackSet?) {
+        // Build a track position lookup for association lines
+        var trackPositions: [String: (x: Float, y: Float, z: Float)] = [:]
+        if let trackSet = tracks {
+            for track in trackSet.tracks {
+                trackPositions[track.trackID] = (x: track.x, y: track.y, z: track.z)
+            }
+        }
+
+        // Debug line format: [x, y, z, r, g, b, a] per vertex (7 floats)
+        var lineVertices = [Float]()
+
+        // Association lines (dashed: accepted=solid green, rejected=dashed red)
+        if showAssociation {
+            for candidate in debug.associationCandidates {
+                guard let trackPos = trackPositions[candidate.trackID] else { continue }
+
+                // We need cluster positions - derive from residual measured positions
+                // For now, draw from track to a point offset by distance in an estimated direction
+                // This is a simplification; full implementation would need cluster centroids
+                let colour: (r: Float, g: Float, b: Float, a: Float) =
+                    candidate.accepted
+                    ? (0.0, 1.0, 0.0, 0.7)  // green for accepted
+                    : (1.0, 0.3, 0.3, 0.4)  // red for rejected
+
+                // Look for matching residual to get measured position
+                if let residual = debug.residuals.first(where: { $0.trackID == candidate.trackID })
+                {
+                    lineVertices.append(contentsOf: [
+                        trackPos.x, trackPos.y, trackPos.z + 0.1, colour.r, colour.g, colour.b,
+                        colour.a,
+                    ])
+                    lineVertices.append(contentsOf: [
+                        residual.measuredX, residual.measuredY, trackPos.z + 0.1, colour.r,
+                        colour.g, colour.b, colour.a,
+                    ])
+                }
+            }
+        }
+
+        // Residual vectors (predicted → measured, magenta)
+        if showResiduals {
+            for residual in debug.residuals {
+                let z: Float = trackPositions[residual.trackID]?.z ?? 0.1
+
+                // Predicted position (yellow dot end)
+                lineVertices.append(contentsOf: [
+                    residual.predictedX, residual.predictedY, z + 0.15, 1.0, 0.8, 0.0, 0.8,  // yellow (predicted)
+                ])
+                // Measured position (magenta dot end)
+                lineVertices.append(contentsOf: [
+                    residual.measuredX, residual.measuredY, z + 0.15, 1.0, 0.0, 1.0, 0.8,  // magenta (measured)
+                ])
+            }
+        }
+
+        if !lineVertices.isEmpty {
+            let bufferSize = lineVertices.count * MemoryLayout<Float>.stride
+            debugLineVertices = device.makeBuffer(
+                bytes: lineVertices, length: bufferSize, options: .storageModeShared)
+            debugLineVertexCount = lineVertices.count / 7
+        } else {
+            debugLineVertexCount = 0
+        }
+
+        // Gating ellipses (rendered as line strips approximating ellipses)
+        if showGating {
+            var ellipseVerts = [Float]()
+            var segments: [(start: Int, count: Int)] = []
+            let segmentCount = 32  // segments per ellipse
+
+            for ellipse in debug.gatingEllipses {
+                let segmentStart = ellipseVerts.count / 7
+                let z: Float = trackPositions[ellipse.trackID]?.z ?? 0.1
+
+                let isSelected = selectedTrackID == ellipse.trackID
+
+                for i in 0...segmentCount {
+                    let angle = Float(i) / Float(segmentCount) * 2.0 * .pi
+
+                    // Ellipse point in local frame
+                    let localX = ellipse.semiMajor * cos(angle)
+                    let localY = ellipse.semiMinor * sin(angle)
+
+                    // Rotate by ellipse rotation
+                    let cosR = cos(ellipse.rotationRad)
+                    let sinR = sin(ellipse.rotationRad)
+                    let worldX = ellipse.centerX + localX * cosR - localY * sinR
+                    let worldY = ellipse.centerY + localX * sinR + localY * cosR
+
+                    ellipseVerts.append(contentsOf: [
+                        worldX, worldY, z + 0.12, 0.3, 0.6, 1.0, isSelected ? 0.9 : 0.5,  // light blue
+                    ])
+                }
+
+                segments.append((start: segmentStart, count: segmentCount + 1))
+            }
+
+            if !ellipseVerts.isEmpty {
+                let bufferSize = ellipseVerts.count * MemoryLayout<Float>.stride
+                ellipseVertices = device.makeBuffer(
+                    bytes: ellipseVerts, length: bufferSize, options: .storageModeShared)
+                ellipseVertexCount = ellipseVerts.count / 7
+                ellipseSegments = segments
+            } else {
+                ellipseVertexCount = 0
+                ellipseSegments = []
+            }
+        } else {
+            ellipseVertexCount = 0
+            ellipseSegments = []
+        }
+    }
+
+    // MARK: - MTKViewDelegate
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        camera.aspectRatio = Float(size.width / size.height)
+    }
+
+    func draw(in view: MTKView) {
+        let trace = PerformanceTrace.begin(
+            "MetalDraw",
+            "points=\(pointCount) bg=\(compositeRenderer?.getStats().background ?? 0) fg=\(compositeRenderer?.getStats().foreground ?? pointCount)"
+        )
+        defer {
+            trace.end(
+                "boxes=\(boxInstanceCount) clusters=\(clusterInstanceCount) debug=\(showDebug)")
+        }
+
+        guard let drawable = view.currentDrawable,
+            let descriptor = view.currentRenderPassDescriptor,
+            let commandBuffer = commandQueue.makeCommandBuffer(),
+            let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: descriptor)
+        else { return }
+
+        // Update uniforms
+        uniforms.modelViewProjection = camera.projectionMatrix * camera.viewMatrix
+        uniforms.modelView = camera.viewMatrix
+        uniforms.pointSize = pointSize
+        uniforms.time = Float(CACurrentMediaTime() - startTime)
+
+        encoder.setDepthStencilState(depthStencilState)
+
+        // Draw ground grid first (behind everything)
+        if showGrid, let pipeline = linePipeline, let gridBuf = gridVertices, gridVertexCount > 0 {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBuffer(gridBuf, offset: 0, index: 0)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+            encoder.drawPrimitives(type: .line, vertexStart: 0, vertexCount: gridVertexCount)
+        }
+
+        // Draw point cloud
+        if showPoints || showBackground, let pipeline = pointCloudPipeline {
+            // M3.5: Use composite renderer if available
+            if let composite = compositeRenderer {
+                // Advance background crossfade transition before rendering
+                let transitioning = composite.advanceTransition()
+                composite.render(
+                    encoder: encoder, pipeline: pipeline, uniforms: &uniforms,
+                    drawBackground: showBackground, drawForeground: showPoints)
+                // Keep redrawing while transition blends positions
+                if transitioning { view.needsDisplay = true }
+            } else if showPoints, let buffer = pointBuffer, pointCount > 0 {
+                // Legacy path: single buffer
+                encoder.setRenderPipelineState(pipeline)
+                encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+                encoder.drawPrimitives(type: .point, vertexStart: 0, vertexCount: pointCount)
+            }
+        }
+
+        // M4: Draw cluster boxes first (behind tracks)
+        if showClusters, let pipeline = boxPipeline, let boxVerts = boxVertices,
+            let instances = clusterInstances, clusterInstanceCount > 0
+        {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBuffer(boxVerts, offset: 0, index: 0)
+            encoder.setVertexBuffer(instances, offset: 0, index: 1)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+            encoder.drawPrimitives(
+                type: .line, vertexStart: 0, vertexCount: boxVertexCount,
+                instanceCount: clusterInstanceCount)
+        }
+
+        // Draw track boxes (on top of clusters)
+        if showBoxes, let pipeline = boxPipeline, let boxVerts = boxVertices,
+            let instances = boxInstances, boxInstanceCount > 0
+        {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBuffer(boxVerts, offset: 0, index: 0)
+            encoder.setVertexBuffer(instances, offset: 0, index: 1)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 2)
+            // Draw wireframe boxes as lines (24 vertices per box = 12 edges)
+            encoder.drawPrimitives(
+                type: .line, vertexStart: 0, vertexCount: boxVertexCount,
+                instanceCount: boxInstanceCount)
+        }
+
+        // Draw trails (each trail as a separate lineStrip)
+        if showTrails, let pipeline = trailPipeline, let vertices = trailVertices,
+            !trailSegments.isEmpty
+        {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBuffer(vertices, offset: 0, index: 0)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+
+            // Draw each trail as a separate line strip
+            for segment in trailSegments {
+                encoder.drawPrimitives(
+                    type: .lineStrip, vertexStart: segment.start, vertexCount: segment.count)
+            }
+        }
+
+        // M5: Draw heading arrows
+        if showVelocity || showClusters, let pipeline = linePipeline,
+            let vertices = headingArrowVertices, headingArrowVertexCount > 0
+        {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBuffer(vertices, offset: 0, index: 0)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+            encoder.drawPrimitives(
+                type: .line, vertexStart: 0, vertexCount: headingArrowVertexCount)
+        }
+
+        // M6: Draw debug overlays
+        if showDebug, let pipeline = linePipeline {
+            // Debug lines (association lines + residual vectors)
+            if let vertices = debugLineVertices, debugLineVertexCount > 0 {
+                encoder.setRenderPipelineState(pipeline)
+                encoder.setVertexBuffer(vertices, offset: 0, index: 0)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+                encoder.drawPrimitives(
+                    type: .line, vertexStart: 0, vertexCount: debugLineVertexCount)
+            }
+
+            // Gating ellipses (line strips)
+            if let vertices = ellipseVertices, !ellipseSegments.isEmpty {
+                encoder.setRenderPipelineState(pipeline)
+                encoder.setVertexBuffer(vertices, offset: 0, index: 0)
+                encoder.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
+                for segment in ellipseSegments {
+                    encoder.drawPrimitives(
+                        type: .lineStrip, vertexStart: segment.start, vertexCount: segment.count)
+                }
+            }
+        }
+
+        encoder.endEncoding()
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+    }
+
+    // MARK: - Camera Controls
+
+    /// Handle mouse/trackpad drag for camera orbit or pan.
+    func handleMouseDrag(deltaX: CGFloat, deltaY: CGFloat, isRightButton: Bool, shiftHeld: Bool) {
+        if isRightButton || shiftHeld {
+            // Pan: move camera and target together in screen space
+            let sensitivity: Float = 0.05
+            let viewDir = normalize(camera.position - camera.target)
+            let right = normalize(cross(camera.up, viewDir))
+            // Compute screen-space up (perpendicular to both view direction and right)
+            // rather than using world up, so vertical drag pans vertically on screen
+            let screenUp = normalize(cross(viewDir, right))
+
+            let offset =
+                right * Float(-deltaX) * sensitivity + screenUp * Float(-deltaY) * sensitivity
+            camera.position += offset
+            camera.target += offset
+        } else {
+            // Orbit: rotate around target
+            let sensitivity: Float = 0.005
+
+            // Horizontal rotation (azimuth) around up axis
+            let azimuthDelta = Float(-deltaX) * sensitivity
+
+            // Vertical rotation (elevation)
+            let elevationDelta = Float(-deltaY) * sensitivity
+
+            // Get current camera offset from target
+            var offset = camera.position - camera.target
+            let distance = length(offset)
+
+            // Convert to spherical coordinates
+            let currentElevation = asin(offset.z / distance)
+            let currentAzimuth = atan2(offset.y, offset.x)
+
+            // Apply deltas
+            let newAzimuth = currentAzimuth + azimuthDelta
+            let newElevation = max(
+                -.pi / 2 + 0.1, min(.pi / 2 - 0.1, currentElevation + elevationDelta))
+
+            // Convert back to cartesian
+            offset = simd_float3(
+                distance * cos(newElevation) * cos(newAzimuth),
+                distance * cos(newElevation) * sin(newAzimuth), distance * sin(newElevation))
+
+            camera.position = camera.target + offset
+        }
+    }
+
+    /// Handle scroll wheel or pinch for zoom.
+    func handleZoom(delta: CGFloat) {
+        let sensitivity: Float = 0.1
+        let zoomFactor = 1.0 - Float(delta) * sensitivity
+
+        // Move camera toward/away from target
+        var offset = camera.position - camera.target
+        let newDistance = max(1.0, min(500.0, length(offset) * zoomFactor))
+        offset = normalize(offset) * newDistance
+        camera.position = camera.target + offset
+    }
+
+    /// Reset camera to default view.
+    func resetCamera() {
+        camera.position = simd_float3(0, -30, 20)
+        camera.target = simd_float3(0, 10, 0)
+        camera.up = simd_float3(0, 0, 1)
+    }
+
+    /// Clear all transient data (clusters, tracks, boxes, trails, points) while preserving the grid.
+    func clearTransientData() {
+        // Point cloud
+        compositeRenderer?.clearCache()
+        pointBuffer = nil
+        pointCount = 0
+        pointBufferCapacity = 0
+
+        // Boxes
+        boxVertices = nil
+        boxVertexCount = 0
+        boxInstances = nil
+        boxInstanceCount = 0
+
+        // Clusters
+        clusterInstances = nil
+        clusterInstanceCount = 0
+
+        // Trails
+        trailVertices = nil
+        trailVertexCount = 0
+        trailSegments = []
+
+        // Heading arrows
+        headingArrowVertices = nil
+        headingArrowVertexCount = 0
+
+        // Debug overlays
+        debugLineVertices = nil
+        debugLineVertexCount = 0
+        ellipseVertices = nil
+        ellipseVertexCount = 0
+        ellipseSegments = []
+
+        // Track selection
+        selectedTrackID = nil
+        _lastTracks = nil
+    }
+
+    /// M3.5: Get background cache status for UI display.
+    func getCacheStatus() -> String {
+        compositeRenderer?.cacheStatus ?? "Not using split streaming"
+    }
+
+    /// M6: Hit test tracks at a screen position.
+    /// First checks if the click is inside a projected bounding box, then falls back
+    /// to nearest-centre-point proximity test.
+    func hitTestTrack(at point: CGPoint, viewSize: CGSize) -> String? {
+        guard let tracks = _lastTracks, !tracks.isEmpty else { return nil }
+
+        let mvp = camera.projectionMatrix * camera.viewMatrix
+        let halfWidth = Float(viewSize.width) * 0.5
+        let halfHeight = Float(viewSize.height) * 0.5
+
+        // Helper: project a world point to screen coordinates
+        func projectToScreen(_ worldPos: simd_float3) -> (x: Float, y: Float, visible: Bool) {
+            let clip = mvp * simd_float4(worldPos.x, worldPos.y, worldPos.z, 1.0)
+            guard clip.w > 0 else { return (0, 0, false) }
+            let sx = (clip.x / clip.w + 1.0) * halfWidth
+            let sy = (clip.y / clip.w + 1.0) * halfHeight
+            return (sx, sy, true)
+        }
+
+        let clickX = Float(point.x)
+        let clickY = Float(point.y)
+
+        // Pass 1: Check if click is inside any projected bounding box
+        for track in tracks {
+            let boxHeading = track.bboxHeadingRad != 0 ? track.bboxHeadingRad : track.headingRad
+            let halfL = (track.bboxLength > 0 ? track.bboxLength : 1.0) * 0.5
+            let halfW = (track.bboxWidth > 0 ? track.bboxWidth : 1.0) * 0.5
+            let cosH = cos(boxHeading)
+            let sinH = sin(boxHeading)
+
+            // 4 corners of the box base in world space
+            let corners: [simd_float3] = [
+                simd_float3(
+                    track.x + cosH * halfL - sinH * halfW, track.y + sinH * halfL + cosH * halfW,
+                    track.z),
+                simd_float3(
+                    track.x + cosH * halfL + sinH * halfW, track.y + sinH * halfL - cosH * halfW,
+                    track.z),
+                simd_float3(
+                    track.x - cosH * halfL + sinH * halfW, track.y - sinH * halfL - cosH * halfW,
+                    track.z),
+                simd_float3(
+                    track.x - cosH * halfL - sinH * halfW, track.y - sinH * halfL + cosH * halfW,
+                    track.z),
+            ]
+
+            // Project corners to screen
+            var screenCorners = [(Float, Float)]()
+            var allVisible = true
+            for c in corners {
+                let p = projectToScreen(c)
+                if !p.visible {
+                    allVisible = false
+                    break
+                }
+                screenCorners.append((p.x, p.y))
+            }
+            guard allVisible, screenCorners.count == 4 else { continue }
+
+            // Point-in-polygon test (convex quad)
+            if pointInConvexPolygon(px: clickX, py: clickY, vertices: screenCorners) {
+                return track.trackID
+            }
+        }
+
+        // Pass 2: Fall back to nearest centre point
+        let tolerance: Float = 20.0
+        var bestTrackID: String?
+        var bestDistance: Float = tolerance
+
+        for track in tracks {
+            let p = projectToScreen(simd_float3(track.x, track.y, track.z))
+            guard p.visible else { continue }
+
+            let dx = p.x - clickX
+            let dy = p.y - clickY
+            let distance = sqrt(dx * dx + dy * dy)
+
+            if distance < bestDistance {
+                bestDistance = distance
+                bestTrackID = track.trackID
+            }
+        }
+
+        return bestTrackID
+    }
+
+    /// Test if a point is inside a convex polygon using cross-product winding.
+    private func pointInConvexPolygon(px: Float, py: Float, vertices: [(Float, Float)]) -> Bool {
+        let n = vertices.count
+        guard n >= 3 else { return false }
+        var sign: Float = 0
+        for i in 0..<n {
+            let (ax, ay) = vertices[i]
+            let (bx, by) = vertices[(i + 1) % n]
+            let cross = (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+            if cross != 0 {
+                if sign == 0 {
+                    sign = cross > 0 ? 1 : -1
+                } else if (cross > 0 ? 1 : -1) != Int(sign) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    private var _lastTracks: [Track]?
+
+    /// M3.5: Get point cloud statistics.
+    func getPointCloudStats() -> (background: Int, foreground: Int, total: Int) {
+        compositeRenderer?.getStats() ?? (background: 0, foreground: pointCount, total: pointCount)
+    }
+
+    // MARK: - Track Label Projection
+
+    /// Label data projected to screen coordinates for SwiftUI overlay.
+    struct TrackScreenLabel: Identifiable {
+        let id: String  // trackID
+        let screenX: Float
+        let screenY: Float
+        let classLabel: String
+        let isSelected: Bool
+        /// User-assigned label (set post-projection by AppState). Empty when unset.
+        var userLabel: String = ""
+    }
+
+    /// Project all visible track positions to screen coordinates for label overlay.
+    func projectTrackLabels(viewSize: CGSize) -> [TrackScreenLabel] {
+        guard let tracks = _lastTracks, !tracks.isEmpty else { return [] }
+
+        let mvp = camera.projectionMatrix * camera.viewMatrix
+        let halfWidth = Float(viewSize.width) * 0.5
+        let halfHeight = Float(viewSize.height) * 0.5
+
+        var labels: [TrackScreenLabel] = []
+
+        for track in tracks {
+            // Skip hidden (filtered-out) tracks
+            if hiddenTrackIDs.contains(track.trackID) { continue }
+            // Only label confirmed/tentative tracks
+            if track.state == .deleted || track.state == .unknown { continue }
+
+            // Project position above the bounding box top
+            let worldPos = simd_float4(track.x, track.y, track.z + track.bboxHeight, 1.0)
+            let clip = mvp * worldPos
+            guard clip.w > 0 else { continue }
+
+            let ndcX = clip.x / clip.w
+            let ndcY = clip.y / clip.w
+
+            // Skip tracks outside view frustum (with margin)
+            guard abs(ndcX) < 1.2 && abs(ndcY) < 1.2 else { continue }
+
+            // NDC to screen — SwiftUI uses top-down Y, Metal uses bottom-up
+            let screenX = (ndcX + 1.0) * halfWidth
+            let screenY = (1.0 - ndcY) * halfHeight
+
+            labels.append(
+                TrackScreenLabel(
+                    id: track.trackID, screenX: screenX, screenY: screenY,
+                    classLabel: track.classLabel, isSelected: selectedTrackID == track.trackID))
+        }
+
+        return labels
+    }
+
+    /// Handle keyboard input for camera control.
+    /// Returns true if the key was handled.
+    func handleKeyDown(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let moveStep: Float = 2.0
+        let right = normalize(cross(camera.up, camera.position - camera.target))
+        let forward = normalize(camera.target - camera.position)
+
+        switch keyCode {
+        case 15:  // R - Reset camera
+            resetCamera()
+            return true
+        case 123:  // Left arrow - pan left
+            let offset = right * moveStep
+            camera.position += offset
+            camera.target += offset
+            return true
+        case 124:  // Right arrow - pan right
+            let offset = right * -moveStep
+            camera.position += offset
+            camera.target += offset
+            return true
+        case 125:  // Down arrow - pan backward
+            let offset = forward * -moveStep
+            camera.position += offset
+            camera.target += offset
+            return true
+        case 126:  // Up arrow - pan forward
+            let offset = forward * moveStep
+            camera.position += offset
+            camera.target += offset
+            return true
+        case 24:  // + (equals key) - zoom in
+            handleZoom(delta: 1.0)
+            return true
+        case 27:  // - (minus key) - zoom out
+            handleZoom(delta: -1.0)
+            return true
+        default: return false
+        }
+    }
+}
+
+// MARK: - Camera
+
+struct Camera {
+    var position: simd_float3 = simd_float3(0, -30, 20)
+    var target: simd_float3 = simd_float3(0, 10, 0)
+    var up: simd_float3 = simd_float3(0, 0, 1)
+
+    var fov: Float = 60.0  // degrees
+    var aspectRatio: Float = 1.0
+    var nearPlane: Float = 0.1
+    var farPlane: Float = 500.0
+
+    var viewMatrix: simd_float4x4 { simd_float4x4(lookAt: target, from: position, up: up) }
+
+    var projectionMatrix: simd_float4x4 {
+        simd_float4x4(
+            perspectiveFov: fov * .pi / 180, aspectRatio: aspectRatio, near: nearPlane,
+            far: farPlane)
+    }
+}
+
+// MARK: - Matrix Extensions
+
+extension simd_float4x4 {
+    init(translation t: simd_float3) {
+        self.init(
+            columns: (
+                simd_float4(1, 0, 0, 0), simd_float4(0, 1, 0, 0), simd_float4(0, 0, 1, 0),
+                simd_float4(t.x, t.y, t.z, 1)
+            ))
+    }
+
+    init(rotationZ angle: Float) {
+        let c = cos(angle)
+        let s = sin(angle)
+        self.init(
+            columns: (
+                simd_float4(c, s, 0, 0), simd_float4(-s, c, 0, 0), simd_float4(0, 0, 1, 0),
+                simd_float4(0, 0, 0, 1)
+            ))
+    }
+
+    init(lookAt target: simd_float3, from eye: simd_float3, up: simd_float3) {
+        let z = normalize(eye - target)
+        let x = normalize(cross(up, z))
+        let y = cross(z, x)
+
+        self.init(
+            columns: (
+                simd_float4(x.x, y.x, z.x, 0), simd_float4(x.y, y.y, z.y, 0),
+                simd_float4(x.z, y.z, z.z, 0),
+                simd_float4(-dot(x, eye), -dot(y, eye), -dot(z, eye), 1)
+            ))
+    }
+
+    init(perspectiveFov fovRadians: Float, aspectRatio: Float, near: Float, far: Float) {
+        let y = 1 / tan(fovRadians * 0.5)
+        let x = y / aspectRatio
+        let z = far / (near - far)
+
+        self.init(
+            columns: (
+                simd_float4(x, 0, 0, 0), simd_float4(0, y, 0, 0), simd_float4(0, 0, z, -1),
+                simd_float4(0, 0, z * near, 0)
+            ))
+    }
+}

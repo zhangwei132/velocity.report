@@ -1,0 +1,68 @@
+repos:
+  # Basic file hygiene (fast, reliable)
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v4.6.0
+    hooks:
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+        exclude: "^public_html/src/video/"
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: mixed-line-ending
+
+  # Run repository-level formatting targets for changed files
+  - repo: local
+    hooks:
+      - id: format-go
+        name: format-go (gofmt)
+        entry: make format-go
+        language: system
+        pass_filenames: false
+        files: ^.*\.go$
+        stages: [pre-commit]
+
+      - id: format-python
+        name: format-python (black/ruff in data/ & tools/)
+        entry: make format-python
+        language: system
+        pass_filenames: false
+        # Only run the repo-level python formatter on utility and data scripts
+        files: ^(tools|data)/.*\.py$
+        stages: [pre-commit]
+
+      - id: format-web
+        name: format-web (prettier in web/ & docs/)
+        entry: make format-web
+        language: system
+        pass_filenames: false
+        files: ^(web/|docs/).*(\.js|\.ts|\.svelte|\.css|\.json)$
+        stages: [pre-commit]
+
+      - id: format-mac
+        name: format-mac (swift-format for macOS visualiser)
+        entry: make format-mac
+        language: system
+        pass_filenames: false
+        files: ^tools/visualiser-macos/.*\.swift$
+        stages: [pre-commit]
+
+      - id: format-docs
+        name: format-docs (prettier for Markdown files)
+        entry: make format-docs
+        language: system
+        pass_filenames: false
+        files: \.md$
+        exclude: ^(\.claude/|public_html|web|tools/visualiser-macos/(\.build|build|DerivedData))/
+        stages: [pre-commit]
+
+      - id: format-sql
+        name: format-sql (sql-formatter for SQL scripts)
+        entry: make format-sql
+        language: system
+        pass_filenames: false
+        files: \.sql$
+        stages: [pre-commit]
+
+# Note: Go formatting and linting handled by your editor/IDE
+# Note: Web linting (pnpm) handled by CI on PRs
+# This keeps pre-commit fast and reliable!

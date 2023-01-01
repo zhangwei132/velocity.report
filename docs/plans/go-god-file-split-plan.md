@@ -1,0 +1,1 @@
+../platform/architecture/go-package-structure.md

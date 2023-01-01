@@ -1,0 +1,35 @@
+version: 2
+
+multi-ecosystem-groups:
+  application:
+    schedule:
+      interval: "weekly"
+  documentation:
+    schedule:
+      interval: "monthly"
+
+updates:
+  - package-ecosystem: "gomod"
+    directory: "/"
+    patterns: ["*"]
+    multi-ecosystem-group: "application"
+
+  - package-ecosystem: "pip"
+    directory: "/"
+    patterns: ["*"]
+    multi-ecosystem-group: "application"
+
+  - package-ecosystem: "npm"
+    directory: "/web"
+    patterns: ["*"]
+    multi-ecosystem-group: "application"
+
+  - package-ecosystem: "npm"
+    directory: "/docs_html"
+    patterns: ["*"]
+    multi-ecosystem-group: "documentation"
+
+  - package-ecosystem: "npm"
+    directory: "/public_html"
+    patterns: ["*"]
+    multi-ecosystem-group: "documentation"
